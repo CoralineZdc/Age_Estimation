@@ -14,7 +14,10 @@ def parse_csv_ints(value):
 
 
 def parse_csv_strings(value):
-    return [x.strip() for x in value.split(",") if x.strip()]
+    strings_list = [x.strip() for x in value.split(",") if x.strip()]
+    if strings_list == [""]:
+        return []
+    return strings_list
 
 
 def parse_csv_bool_tuples(value):

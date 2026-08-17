@@ -38,6 +38,7 @@ if __name__ == "__main__":
     dataset_list = args.datasets
     print(f"Datasets to run Optuna on: {dataset_list}")
     training_mode = args.training_mode
+    print(f"Training modes to run Optuna on: {training_mode}")
 
     explored_trials = []
     if args.resume:
@@ -46,7 +47,7 @@ if __name__ == "__main__":
             parts = log.split("_")
             parts[-1] = parts[-1].replace(".csv", "")
             dataset = parts[1]
-            mode = parts[2]
+            mode = (parts[2] == "pretrained", parts[3] == "freezed")
             if dataset in dataset_list and mode in training_mode:
                 explored_trials.append((dataset, mode))
 
