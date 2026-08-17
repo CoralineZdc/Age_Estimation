@@ -7,7 +7,6 @@ import shutil
 import numpy as np
 from types import SimpleNamespace
 
-from src.training.train import run_training
 
 # Navigate UP 3 levels: training -> src -> Age_Estimation
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
@@ -16,6 +15,7 @@ if project_root not in sys.path:
 
 from src.utils.training_utils import set_seed
 from src.utils.parsing_utils import *
+from src.training.train import run_training
 
 
 
