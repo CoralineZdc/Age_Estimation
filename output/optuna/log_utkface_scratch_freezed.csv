@@ -1,0 +1,3 @@
+number,value,datetime_start,datetime_complete,duration,state,params_batch_size,params_data_augmentation_param,params_dataset,params_dropout_rate,params_learning_rate,params_lr-threshold,params_lr_factor,params_lr_patience,params_model,params_optimizer
+0,,2026-08-17 11:15:36.243021,2026-08-17 11:17:17.505461,0 days 00:01:41.262440,PRUNED,48,3,utkface224,0.2894230852895046,0.0005875940587597979,4.965724034271495e-05,0.34992586722800656,17,vgg19,sgd
+1,,2026-08-17 11:17:17.526441,2026-08-17 11:18:56.262194,0 days 00:01:38.735753,PRUNED,40,12,utkface224,0.3001545784273423,0.0008389396732927531,4.63004774461249e-05,0.15302569926697973,18,vgg19,adam
