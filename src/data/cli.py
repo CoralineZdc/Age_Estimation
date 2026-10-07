@@ -3,11 +3,10 @@ from pathlib import Path
 import argparse
 from src.data.processing import ProcessorFactory, AgeDBProcesser, UTKFaceProcesser, IMDBWikiProcesser
 
-if __name__ == "__main__":
-    # CONFIGURATION
+def main():
     parser = argparse.ArgumentParser(description="Prepare dataset for age estimation.")
     parser.add_argument("--dataset", type=str, default="AgeDB", choices=["all", "AgeDB", "UTKFace", "Wiki", "IMDb"], help="Dataset to prepare (default: AgeDB)")
-    parser.add_argument("--size", type=int, default=224, help="Size to which images will be resized (default: 48)")
+    parser.add_argument("--size", type=int, default=224, help="Size to which images will be resized (default: 224)")
     parser.add_argument("--data_dir", type=str, required=True, help="Path to the data directory containing AgeDB (default: ../Data/Age)")
     parser.add_argument("--output_dir", type=str, default="./data", help="Path to the output directory for processed CSVs (default: ./data)")
     parser.add_argument("--dry_run", action="store_true", help="If set, will not write files but will log actions (default: False)")
@@ -41,3 +40,6 @@ if __name__ == "__main__":
             raise ValueError(f"Unknown dataset: {args.dataset}. Valid options are: {list(DATASET_CONFIG.keys())}")
         processer = processer_class(name=args.dataset, data_dir=DATA_DIR, output_dir=OUTPUT_DIR, size=size, children=args.children, dry_run=DRY_RUN)
         processer.prepare()
+
+if __name__ == "__main__":
+    main()

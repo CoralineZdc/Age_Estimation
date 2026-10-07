@@ -5,9 +5,7 @@ Age Estimation - Data Preparation
 # ===============================================================================
 # IMPORTS
 # ===============================================================================
-import os
 import random
-import sys
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -77,7 +75,7 @@ def parse_agedb(root: Path, size: int, children: bool, logs: List[str]) -> Tuple
     dataset = []
     categories = []
     # Implement parsing logic for AgeDB dataset
-    files = [f for f in os.listdir(root) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tiff'))]
+    files = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff']]
 
     for i, filename in enumerate(files):
         try:
@@ -104,7 +102,7 @@ def parse_utkface(root: Path, size: int, children: bool, logs: List[str]) -> Tup
     dataset = []
     categories = []  # UTKFace does not have categories for splitting, but we keep the structure for consistency
 
-    files = [f for f in os.listdir(root) if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tiff'))]
+    files = [f for f in root.iterdir() if f.is_file() and f.suffix.lower() in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff']]
 
     for i, filename in enumerate(files):
         try:
@@ -172,7 +170,7 @@ def parse_imdb_wiki(root: Path, size: int, children: bool, logs: List[str]) -> T
             pixels = image_to_gray_pixels(np.array(crop), size=size)
 
             # Extract age from photo taken and full path
-            fname = os.path.basename(full_path)
+            fname = full_path.name
             parts = fname.split('_')
             if len(parts) < 2: continue
             yob = int(parts[1 if data_name == "wiki" else 2].split('-')[0]) 

@@ -4,12 +4,6 @@ import sys
 import argparse
 import pandas as pd
 
-# Navigate UP 3 levels: training -> src -> Age_Estimation
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-if project_root not in sys.path and os.path.exists(os.path.join(project_root, "Age_Estimation")):
-    sys.path.insert(0, project_root)
-project_root = os.path.join(project_root, "Age_Estimation")
-
 from src.utils.parsing_utils import *
 
 

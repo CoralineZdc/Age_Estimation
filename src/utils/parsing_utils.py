@@ -1,8 +1,10 @@
-import os
+from pathlib import Path
+from typing import Any, Optional, Dict
 
 
-def repo_root() -> str:
-    return os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+def get_project_root() -> Path:
+    """Returns the absolute root directory of the project."""
+    return Path(__file__).resolve().parents[2]
 
 
 def parse_csv_floats(value):
@@ -34,24 +36,25 @@ def parse_csv_bool_tuples(value):
     return result
 
 
-def get_simu_params(state_dict_path):
+def get_simu_params(state_dict_path: Path) -> dict[str, Any]:
     """
-    Extract simulation parameters from the state dictionary path.
-
+    Extracts simulation parameters from the directory name of the state_dict_path.
+    
     Args:
-        state_dict_path: Path to the state dictionary file.
+        state_dict_path: Path to the state dict file.
     Returns:
-        A dictionary containing the extracted simulation parameters.
+        Dictionary of simulation parameters extracted from the directory name.
     """
-    dir_name = os.path.dirname(state_dict_path)
-    dir_name = dir_name.split("/")[-1]  # Get the last part of the path
-    params_list = dir_name.split("_")  # Split by underscores
+    dir_name = state_dict_path.parent.name
     params = {}
-    for param in params_list:
-        for id_char in range(len(param)):
-            if param[id_char].isdigit():
-                break
-        key = param[:id_char]
-        value = param[id_char:]
-        params[key] = value
+    for param in dir_name.split("_"):
+        if "-" in param:
+            key, value = param.split("-", 1)
+            params[key] = value
+        else:
+            idx = next((i for i, c in enumerate(param) if c.isdigit()), len(param))
+            key, value = param[:idx], param[idx:]
+            if key:
+                params[key] = value
+    params["model"] = state_dict_path.parent.parent.name
     return params

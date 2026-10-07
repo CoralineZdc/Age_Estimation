@@ -126,7 +126,7 @@ class DatasetProcessor(ABC):
             # Convert to DataFrame and save, "cat" column is empty or None if categories are not applicable
             df = pd.DataFrame(data, columns=["id", "cat", "age", "pixels"])
 
-            out_path = self.output_dir / f"{split_name}-{'children-' if self.children else ''}{self.name.lower()}{self.size}.csv"
+            out_path = self.output_dir / f"{split_name}-{'children-' if self.children else ''}{self.name.lower()}.csv"
             if not self.dry_run:
                 df.to_csv(out_path, index=False)
             else:

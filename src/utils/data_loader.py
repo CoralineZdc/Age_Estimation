@@ -1,225 +1,185 @@
-"""Age Dataset class."""
+"""Age Dataset module supporting single-target age regression."""
 
-from __future__ import print_function
-
-import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import torch
-import torch.utils.data as data
 from PIL import Image
-import re
+from torch.utils.data import Dataset
+
+from src.utils.parsing_utils import get_project_root
 
 
-class DataLoader(data.Dataset):
-    """Age Dataset.
+@dataclass
+class DatasetStats:
+    image_mean: List[float]
+    image_std: List[float]
+    image_size: int
 
-    Args:
-        split: Dataset split to use ("Train", "Test", or "Val").
-        csv_path: Path to the CSV file (train, val, or test).
-        transform: Transform pipeline applied at sample fetch time.
-    """
 
-    label_mean = None
-    label_std = None
-    image_mean = None
-    image_std = None
+class AgeDataset(Dataset):
+    """Dataset for facial age regression."""
 
-    face_detector = None
-    data_protocol = "small_split"
-    split_file_overrides = {}
+    TARGET_COLUMN = "age"
 
-    @classmethod
-    def _repo_root(cls):
-        return os.path.dirname(os.path.abspath(__file__))
+    def __init__(
+        self,
+        dataset: str = "agedb",
+        split: str = "Train",
+        num_channels: int = 3,
+        transform: Optional[Callable] = None,
+        split_overrides: Optional[dict[str, str]] = None,
+        display: bool = True,
+    ) -> None:
+        super().__init__()
+        if split not in {"Train", "Test", "Val"}:
+            raise ValueError(f"Unknown split: {split}")
 
-    @classmethod
-    def set_data_protocol(cls, protocol):
-        if protocol not in {"small_split"}:
-            raise ValueError("Unknown data protocol: {}".format(protocol))
-        cls.data_protocol = protocol
-
-    @classmethod
-    def _get_split_candidates(cls, split, dataset):
-        if split in cls.split_file_overrides and cls.split_file_overrides[split]:
-            return [cls.split_file_overrides[split]]
-
-        
-
-        small_split_to_file = {
-            "Train": [f"./data/train-{dataset}.csv"],
-            "Test": [f"./data/test-{dataset}.csv"],
-            "Val": [f"./data/val-{dataset}.csv"],
-        }
-
-        return small_split_to_file[split]
-
-    @classmethod
-    def _resolve_data_file(cls, candidates):
-        for candidate in candidates:
-            search_paths = [candidate]
-            if not os.path.isabs(candidate):
-                search_paths.append(os.path.join(cls._repo_root(), candidate))
-                search_paths.append(os.path.join(cls._repo_root(), "data", candidate))
-
-            for path in search_paths:
-                if os.path.exists(path):
-                    return path
-        raise FileNotFoundError("No dataset file found. Tried: {}".format(", ".join(candidates)))
-
-    @classmethod
-    def set_split_files(cls, train_file=None, test_file=None, val_file=None):
-        split_map = {
-            "Train": train_file,
-            "Test": test_file,
-            "Val": val_file,
-        }
-        for split_name, file_path in split_map.items():
-            if file_path:
-                cls.split_file_overrides[split_name] = file_path
-            elif split_name in cls.split_file_overrides:
-                del cls.split_file_overrides[split_name]
-
-        cls.label_mean = None
-        cls.label_std = None
-        cls.image_mean = None
-        cls.image_std = None
-
-    @classmethod
-    def _ensure_label_stats(cls, dataset):
-        if cls.label_mean is not None and cls.label_std is not None:
-            return
-
-        train_path = cls._resolve_data_file(cls._get_split_candidates("Train", dataset))
-        train_df = pd.read_csv(train_path)
-        label_array = train_df["age"].to_numpy(dtype=np.float32)
-        cls.label_mean = torch.tensor(label_array.mean(axis=0), dtype=torch.float32)
-        cls.label_std = torch.tensor(label_array.std(axis=0), dtype=torch.float32)
-        cls.label_std[cls.label_std == 0] = 1.0
-
-    @classmethod
-    def _ensure_image_stats(cls, dataset):
-        if cls.image_mean is not None and cls.image_std is not None:
-            return
-
-        train_path = cls._resolve_data_file(cls._get_split_candidates("Training", dataset))
-        train_df = pd.read_csv(train_path)
-        pixels = []
-        for pixel_entry in train_df["pixels"]:
-            pixel_str = str(pixel_entry).strip()
-            if pixel_str.lower() == "nan" or not pixel_str:
-                continue
-            try:
-                values = list(map(int, pixel_str.split()))
-            except ValueError:
-                continue
-            if len(values) != 48 * 48:
-                continue
-            pixels.append(np.array(values, dtype=np.float32) / 255.0)
-
-        if not pixels:
-            cls.image_mean = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32)
-            cls.image_std = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32)
-            return
-
-        pixel_array = np.stack(pixels, axis=0)
-        mean = float(pixel_array.mean())
-        std = float(pixel_array.std())
-        if std == 0.0:
-            std = 1.0
-
-        cls.image_mean = torch.tensor([mean, mean, mean], dtype=torch.float32)
-        cls.image_std = torch.tensor([std, std, std], dtype=torch.float32)
-
-    
-    def find_size(self, dataset):
-        match = re.search(r"(\d+)$", dataset)
-        return int(match.group(1)) if match else 224
-
-    def __init__(self, dataset = "agedb224",split="Train", transform=None):
-        self.transform = transform
-        self.split = split
         self.dataset = dataset
+        self.split = split
+        self.num_channels = num_channels
+        self.transform = transform
+        self.display = display
+        self.split_overrides = split_overrides or {}
 
-        if self.split not in {"Train", "Test", "Val"}:
-            raise ValueError("Unknown split: {}".format(self.split))
+        # Resolve CSV data path and load split
+        file_path = self._resolve_data_file(split, dataset)
+        df = pd.read_csv(file_path)
 
-        split_candidates = self._get_split_candidates(self.split, self.dataset)
-        split_file = self._resolve_data_file(split_candidates)
-        self.data = pd.read_csv(split_file)
-        pixels_series = self.data["pixels"]
-        age_series = self.data["age"]
+        if self.TARGET_COLUMN not in df.columns:
+            raise ValueError(f"Target column '{self.TARGET_COLUMN}' not found in file '{file_path}'.")
 
+        # Compute dataset stats and process dataframe in a single pass
+        self.stats = self._compute_stats(df)
+        self.images, self.labels = self._process_dataframe(df)
+
+
+    def _resolve_data_file(self, split: str, dataset: str) -> Path:
+        """
+        Resolve the path to the dataset CSV file for the given split and dataset name.
+        
+        Args:
+            split: Dataset split name ("Train", "Test", "Val").
+            dataset: Dataset name (e.g., "agedb", "utkface").
+        Returns:
+            Path to the resolved CSV file.
+        Raises:
+            FileNotFoundError: If the CSV file cannot be located.
+        """
+        if split in self.split_overrides:
+            return Path(self.split_overrides[split])
+
+        filename = f"{split.lower()}-{dataset}.csv"
+        root = get_project_root()
+        candidates = [
+            Path(filename),
+            root / "data" / filename,
+            root / filename,
+        ]
+
+        for path in candidates:
+            if path.exists():
+                return path.resolve()
+
+        raise FileNotFoundError(f"Dataset split CSV not found for '{dataset}' ({split}).")
+
+
+    def _compute_stats(self, df: pd.DataFrame) -> DatasetStats:
+        """
+        Compute spatial image size and default channel statistics.
+        
+        Args:
+            df: DataFrame containing the dataset split.
+        Returns:
+            DatasetStats containing mean, std, and spatial image size.
+        """
+        first_pixel_str = str(df["pixels"].iloc[0]).strip()
+        pixel_count = len(first_pixel_str.split())
+        image_size = int(np.sqrt(pixel_count))
+
+        return DatasetStats(
+            image_mean=[0.5] * self.num_channels,
+            image_std=[0.5] * self.num_channels,
+            image_size=image_size,
+        )
+
+
+    def _process_dataframe(self, df: pd.DataFrame) -> Tuple[List[np.ndarray], torch.Tensor]:
+        """
+        Process the DataFrame to extract images and age targets, filtering invalid rows.
+
+        Args:
+            df: DataFrame containing the dataset split.
+        Returns:
+            Tuple of (list of processed image arrays, tensor of target age labels).
+        """
         processed_images = []
         processed_labels = []
+        expected_pixels = self.stats.image_size ** 2
+        dropped_invalid = 0
         dropped_outliers = 0
+        total_rows = len(df)
 
-        for idx, pixel_entry in enumerate(pixels_series):
-            print(f"Processing {self.split} Data: |{'█'*int((idx+1) / len(pixels_series) * 20)}{' '*int(20 - int((idx+1) / len(pixels_series) * 20))}| {idx + 1}/{len(pixels_series)} [{(idx+1) / len(pixels_series) * 100:.2f}%]", end="\r")
+        for row_number, (_, row) in enumerate(df.iterrows(), start=1):
+            if self.display:
+                progress = row_number / total_rows
+                bar = "█" * int(progress * 20) + " " * int(20 - int(progress * 20))
+                print(f"Processing {self.split} Data: |{bar}| {row_number}/{total_rows} [{progress * 100:.2f}%]", end="\r")
 
-            pixel_str = str(pixel_entry).strip()
-            if pixel_str.lower() == "nan" or not pixel_str:
+            pixel_str = str(row["pixels"]).strip()
+            if not pixel_str or pixel_str.lower() == "nan":
+                dropped_invalid += 1
                 continue
 
             try:
-                pixels = list(map(int, pixel_str.split()))
+                pixels = np.fromstring(pixel_str, dtype=np.uint8, sep=" ")
             except ValueError:
-                print("Warning: Could not parse {} pixel string '{}' at index {}. Skipping this entry.".format(self.split, pixel_str, idx))
+                dropped_invalid += 1
                 continue
 
-            #if len(pixels) != 224 * 224:
-            #    print("Warning: {} pixel string has incorrect length ({}) for 224x224 image at index {}. Skipping this entry.".format(self.split, len(pixels), idx))
-            #    continue
+            if len(pixels) != expected_pixels:
+                dropped_invalid += 1
+                continue
 
-            label_values = age_series.iloc[idx]
-
-            label_array = np.asarray(label_values, dtype=np.float32)
-            if (label_array < 0).any() or (label_array > 100).any():
+            label_val = float(row[self.TARGET_COLUMN])
+            if not np.isfinite(label_val) or label_val < 0.0 or label_val > 100.0:
                 dropped_outliers += 1
                 continue
 
-            size = self.find_size(self.dataset)
-            arr_2d = np.array(pixels, dtype=np.uint8).reshape(size, size)
-            # arr_3d = np.stack([arr_2d, arr_2d, arr_2d], axis=2)
-            processed_images.append(arr_2d)
-            processed_labels.append(label_values)
+            arr_2d = pixels.reshape(self.stats.image_size, self.stats.image_size)
+            arr_chan = arr_2d if self.num_channels == 1 else np.stack([arr_2d] * 3, axis=-1)
 
-        if dropped_outliers > 0:
-            print(
-                "[Label Warning] '{}' dropped {} rows with labels outside [0, 100].".format(
-                    split_file,
-                    dropped_outliers,
-                )
-            )
+            processed_images.append(arr_chan)
+            processed_labels.append(label_val)
 
-        self.images = processed_images
-        # self._ensure_label_stats()
-        self.labels = torch.tensor(processed_labels, dtype=torch.float32)
-        # self.labels = (labels - self.label_mean) / self.label_std
+        if self.display:
+            print(" " * 80, end="\r")  # Clear line
+            if dropped_invalid > 0 or dropped_outliers > 0:
+                print(f"[{self.split} Warning] Dropped {dropped_invalid} invalid pixels and {dropped_outliers} age outliers (<0 or >100).")
+            print(f"Finished processing {self.split} data. Total valid samples: {len(processed_images)}")
 
-        if self.split == "Train":
-            self.train_data = self.images
-            self.train_labels = self.labels
-        elif self.split == "Test":
-            self.Test_data = self.images
-            self.Test_labels = self.labels
-        else:
-            self.Val_data = self.images
-            self.Val_labels = self.labels
+        labels_tensor = torch.tensor(processed_labels, dtype=torch.float32).unsqueeze(1)
+        return processed_images, labels_tensor
 
-        print("Finished processing {} data. Total valid samples: {}          ".format(self.split, len(self.images)))
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Get a sample from the dataset by index.
+
+        Args:
+            index: Index of the sample to retrieve.
+        Returns:
+            Tuple of (image tensor, label tensor).
+        """
         img = Image.fromarray(self.images[index])
         if self.transform is not None:
             img = self.transform(img)
         target = self.labels[index]
-        if not isinstance(target, torch.Tensor):
-            target = torch.tensor(target, dtype=torch.float32)
-
-        target = target.unsqueeze(0) 
         return img, target
 
-    def __len__(self):
+
+    def __len__(self) -> int:
         return len(self.images)

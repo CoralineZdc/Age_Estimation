@@ -1,322 +1,347 @@
+"""Training execution module featuring an encapsulated Trainer class for Age Estimation."""
+
 import argparse
-import os
-import random
-import numpy as np
-import torch
 import csv
+from pathlib import Path
+from typing import Dict, Optional, Tuple, Union
+
 import optuna
+import torch
+import torch.nn as nn
 
-from src.utils.training_utils import *
-from src.utils.data_loader import DataLoader
-from src.transforms import transforms 
-
-
-def save_checkpoint(state, filename):
-    """Save a training checkpoint to disk."""
-    torch.save(state, filename)
-
-
-def train(epoch, dataloader, net, optimizer, criterion, use_cuda, opt, trial=None):
-    """Run one training epoch and return the average loss."""
-    net.train()
-    total_loss = 0.0
-    total_batches = 0
-
-    print("\nEpoch: {}".format(epoch))
-    print("LR: {}".format(optimizer.param_groups[0]["lr"]))
-
-    for inputs, targets in dataloader:
-        print(f"Training: |{'█'*int((total_batches + 1) / len(dataloader) * 20)}{' '*int(20 - int((total_batches + 1) / len(dataloader) * 20))}| {(total_batches + 1) / len(dataloader) * 100 :.2f}% [{total_batches + 1}/{len(dataloader)}]", end="\r")
-        if use_cuda:
-            inputs, targets = inputs.cuda(), targets.cuda()
-
-        if targets.dim() == 1:
-            targets = targets.unsqueeze(1)
-
-        optimizer.zero_grad()
-        outputs = net(inputs)
-
-        loss = torch.nn.L1Loss()(outputs, targets)  # Use L1 loss (Mean Absolute Error) for regression
-        loss.backward()
-
-        if opt.grad_clip > 0.0:
-            clip_gradient(optimizer, opt.grad_clip)
-        optimizer.step()
-
-        total_loss += loss.item()
-        total_batches += 1
-
-    avg_loss = total_loss / max(total_batches, 1)
-    print("Train Loss: {:.4f}                                   ".format(avg_loss))
-    return avg_loss
+from src.evaluation.test import evaluate
+from src.utils import (
+    AgeDataset,
+    get_parameter_groups,
+    get_transforms,
+    load_model,
+    load_pretrained_weights,
+    set_backbone_trainable,
+    set_seed,
+)
 
 
-def evaluate(dataloader, model, criterion, use_cuda, opt, trial=None):
-    model.eval()
-    total_loss = 0.0
-    total_batches = 0
-    all_predictions = []
-    all_targets = []
+class Trainer:
+    """Encapsulates execution state, optimization loop, and metric logging for age estimation."""
 
-    with torch.no_grad():
-        for inputs, targets in dataloader:
-            if use_cuda:
-                inputs, targets = inputs.cuda(), targets.cuda()
+    def __init__(
+        self, opt: argparse.Namespace, trial: Optional[optuna.trial.Trial] = None
+    ) -> None:
+        self.opt = opt
+        self.trial = trial
+        self.is_optuna = trial is not None
+        self.display = not self.is_optuna
+        self.device = torch.device("cuda" if torch.cuda.is_available() and opt.device == "cuda" else "cpu")
+        self.num_channels = 1 if opt.pretrained and opt.weights_source == "custom" else 3
 
-            if targets.dim() == 1:
-                targets = targets.unsqueeze(1) 
+        set_seed(opt.seed)
+        if self.display:
+            self._setup_logging()
+        self._setup_dataloaders()
+        self._setup_model()
+        self._setup_optimization()
 
-            outputs = model(inputs)
-            loss = torch.nn.L1Loss()(outputs, targets)  # Use L1 loss
-            
-            total_loss += loss.item()
-            total_batches += 1
-
-            all_predictions.append(outputs.cpu())
-            all_targets.append(targets.cpu())
-
-    avg_loss = total_loss / max(total_batches, 1)
-
-    return avg_loss
-
-
-def run_training(opt, trial=None):
-    set_seed(opt.seed)
-
-    input_size = [char for char in opt.dataset if char.isdigit()]
-    input_size = int(''.join(input_size))
-
-    DataLoader.set_data_protocol("small_split")
-    print("[Small Split] Using current extracted CSVs in ./data")
-
-    use_cuda = torch.cuda.is_available()
-    if opt.cuda and not use_cuda:
-        print("[Warning] --cuda was requested but CUDA is not available. Falling back to CPU.")
-
-    start_epoch = 0
-    total_epoch = opt.epochs
-    early_stop_patience = opt.early_stopping_patience
-    best_score = float("inf")
-    early_stop_counter = 0
-
-    data_augmentation = opt.data_augmentation_param > 0
-    scale = opt.data_augmentation_param / 100.0
-    rotation = opt.data_augmentation_param
-    hor_shift = opt.data_augmentation_param / 100.0
-    ver_shift = opt.data_augmentation_param / 100.0
-
-    folder_name = f"{opt.model}/seed{opt.seed}_dataset-{opt.dataset}_opt-{opt.optimizer}_lr{opt.learning_rate:.5f}_bs{opt.batch_size}_dropout{opt.dropout_rate:.1f}{f'_scale{scale:.1f}_rot{rotation:.1f}_hor-shift{hor_shift:.1f}_ver-shift{ver_shift:.1f}' if data_augmentation else ''}_lr-factor{opt.lr_factor:.1f}_lr-patience{opt.lr_patience}_lr-threshold{opt.lr_threshold:.4f}_lr-threshold-mode-{opt.lr_threshold_mode}_lr-cooldown{opt.lr_cooldown}_lr-min{opt.lr_min:.1f}"
-    print("Folder name for this run:", folder_name)
-    path = os.path.join(opt.output_dir, folder_name)
-    os.makedirs(path, exist_ok=True)
-
-
-    num_channels = 3 if opt.pretrained and opt.model != "efficientnet" else 1
-    model = load_model(opt.model, num_channels=num_channels, num_outputs=opt.num_outputs, dropout_rate=opt.dropout_rate, freezed=opt.freezed)
     
-    pretrain_dataset_name = None
-    if opt.pretrained:
-        model, pretrain_dataset_name = load_pretrained_weights(model, opt.model)
-        print(f"Loaded pretrained weights for {opt.model} trained on {pretrain_dataset_name} dataset.")
+    def _setup_dataloaders(self) -> None:
+        """Sets up training and validation dataloaders based on input parameters and transformations."""
+        image_mean = [0.485, 0.456, 0.406] if self.opt.weights_source == "imagenet" else [0.5] * self.num_channels
+        image_std = [0.229, 0.224, 0.225] if self.opt.weights_source == "imagenet" else [0.5] * self.num_channels
 
-    normalization_mean, normalization_std = None, None
-    if pretrain_dataset_name == "ms1m":
-        input_size = 112
-        normalization_mean = [0.5] * num_channels
-        normalization_std = [0.5] * num_channels
-    elif pretrain_dataset_name == "vggface":
-        input_size = 224
-        normalization_mean = [0.5] * num_channels
-        normalization_std = [0.5] * num_channels
-
-    if data_augmentation:
-        transform_list = [
-            transforms.GrayScale(num_output_channels=3) if opt.pretrained and opt.model != "efficientnet" else lambda x: x,
-            transforms.Resize((input_size, input_size)),
-            transforms.RandomResizedCrop(input_size, scale=(1-scale, 1+scale), ratio=(1.0, 1.0)),
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomRotation(degrees=rotation),
-            transforms.RandomShift(shift_range=(hor_shift, ver_shift)),
-            transforms.Normalize(mean=normalization_mean, std=normalization_std) if normalization_mean and normalization_std else lambda x: x,
-            transforms.ToTensor()
-        ]
-
-        train_transform = transforms.Compose(transform_list)
-    else:
-        train_transform = transforms.Compose([
-            transforms.Resize((input_size, input_size)),
-            transforms.GrayScale(num_output_channels=3) if opt.pretrained and opt.model != "efficientnet" else lambda x: x,
-            transforms.Normalize(mean=normalization_mean, std=normalization_std) if normalization_mean and normalization_std else lambda x: x,
-            transforms.ToTensor()
-        ])
-
-    val_transform = transforms.Compose([
-        transforms.Resize((input_size, input_size)),
-            transforms.GrayScale(num_output_channels=3) if opt.pretrained and opt.model != "efficientnet" else lambda x: x,
-        transforms.Normalize(mean=normalization_mean, std=normalization_std) if normalization_mean and normalization_std else lambda x: x,
-        transforms.ToTensor()
-    ])
-
-    train_dataset = DataLoader(dataset=opt.dataset, split="Train", transform=train_transform)
-    trainloader = torch.utils.data.DataLoader(train_dataset, batch_size=opt.batch_size, shuffle=True, num_workers=4)
-
-    val_dataset = DataLoader(dataset=opt.dataset, split="Val", transform=val_transform)
-    valloader = torch.utils.data.DataLoader(val_dataset, batch_size=opt.batch_size, shuffle=False, num_workers=4)
-
-
-    print(
-        "Model: {}".format(
-            opt.model.upper()
+        train_tf, val_tf = get_transforms(
+            image_mean=image_mean,
+            image_std=image_std,
+            input_size=self.opt.input_size,
+            data_augmentation=self.opt.data_augmentation,
+            num_channels=self.num_channels,
         )
-    )
 
-    if use_cuda:
-        model = model.cuda()
+        train_ds = AgeDataset(dataset=self.opt.dataset, split="Train", transform=train_tf, display=self.display)
+        val_ds = AgeDataset(dataset=self.opt.dataset, split="Val", transform=val_tf, display=self.display)
 
-    if opt.optimizer == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=opt.learning_rate)
-    elif opt.optimizer == "adamw":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=opt.learning_rate)
-    elif opt.optimizer == "sgd":
-        optimizer = torch.optim.SGD(model.parameters(), lr=opt.learning_rate)
-    else:
-        raise ValueError("Unsupported optimizer: {}".format(opt.optimizer))
-    
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode="min",
-        factor=opt.lr_factor,
-        patience=opt.lr_patience,
-        threshold=opt.lr_threshold,
-        threshold_mode=opt.lr_threshold_mode,
-        cooldown=opt.lr_cooldown,
-        min_lr=opt.lr_min,
-    )
+        self.train_loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=self.opt.batch_size, shuffle=True, num_workers=self.opt.num_workers
+        )
+        self.val_loader = torch.utils.data.DataLoader(
+            val_ds, batch_size=self.opt.batch_size, shuffle=False, num_workers=self.opt.num_workers
+        )
 
-    prev_lr = optimizer.param_groups[0]["lr"]
-    checkpoint_path = os.path.join(path, "checkpoint.pth")
-    start_epoch = 0
+    def _setup_model(self) -> None:
+        """Instantiates the model architecture, loads weights, and transfers model to target device."""
+        if self.opt.resume:
+            state_dict_path = Path(self.opt.output_dir) / self._setup_folder_name() / "best_model_state.pth"
+            if state_dict_path.exists():
+                print(f"Resuming training from checkpoint: {state_dict_path}")
+                self.model = torch.load(state_dict_path, map_location=self.device)
+                return
+            else:
+                print(f"Checkpoint not found at {state_dict_path}. Starting fresh.")
 
-    if opt.resume and os.path.exists(checkpoint_path):
-        print("Resuming from checkpoint...")
-        checkpoint = torch.load(checkpoint_path)
-        model.load_state_dict(checkpoint["model"])
-        try:
-            optimizer.load_state_dict(checkpoint["optimizer"])
-        except Exception:
-            print("Warning: checkpoint optimizer state is incompatible; using fresh optimizer state")
-        try:
-            scheduler.load_state_dict(checkpoint["scheduler"])
-        except Exception:
-            print("Warning: checkpoint scheduler state is incompatible; using fresh scheduler state")
-        start_epoch = checkpoint["epoch"] + 1
-        best_score = float(checkpoint.get("best_score", float("inf")))
-        early_stop_counter = int(checkpoint.get("early_stop_counter", 0))
-        print("Resume state: best_score={:.6f}, early_stop_counter={}".format(best_score, early_stop_counter))
-    else:
-        if opt.no_checkpoint:
-            print("Checkpoint disabled; starting from scratch")
-        elif os.path.exists(checkpoint_path):
-            print("Checkpoint found but resume is disabled; starting from scratch")
+        self.model = load_model(
+            model_name=self.opt.model,
+            num_channels=self.num_channels,
+            num_outputs=1,
+            dropout_rate=self.opt.dropout_rate,
+            freezed=self.opt.freezed,
+            display=self.display,
+        )
+        if self.opt.pretrained:
+            self.model, _ = load_pretrained_weights(
+                model=self.model,
+                model_name=self.opt.model,
+                weights_source=self.opt.weights_source,
+                display=self.display,
+            )
+
+        self.model.to(self.device)
+
+
+    def _setup_optimization(self) -> None:
+        """Configures optimizer, loss criterion, AMP scaler, and LR scheduler."""
+        groups = get_parameter_groups(self.model, self.opt.head_lr, self.opt.backbone_lr, self.opt.weight_decay)
+        opts = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}
+        criterions = {"l1": nn.L1Loss, "mse": nn.MSELoss, "huber": nn.HuberLoss}
+        self.optimizer = opts[self.opt.optimizer.lower()](groups)
+
+        if self.opt.criterion not in criterions:
+            raise ValueError(f"Unsupported criterion: {self.opt.criterion}. Supported: {list(criterions.keys())}")
+        self.criterion = criterions[self.opt.criterion]()
+
+        self.scaler = torch.amp.GradScaler("cuda", enabled=self.opt.use_amp and self.device.type == "cuda")
+
+        if self.opt.scheduler == "reduce_on_plateau":
+            self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                self.optimizer, mode="min", factor=self.opt.lr_factor, patience=self.opt.lr_patience
+            )
         else:
-            print("No checkpoint found, starting from scratch")
+            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, T_max=self.opt.epochs)
 
-    log_file = os.path.join(path, "log.csv")
-    write_header = True
-    if opt.resume and os.path.exists(log_file) and os.path.getsize(log_file) > 0:
-        write_header = False
 
-    with open(log_file, "a" if not write_header else "w") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["epoch", "train_loss", "val_loss"])
+    def _setup_folder_name(self) -> str:
+        """Constructs a descriptive output folder path based on experiment options."""
+        freeze_str = f"_unfreeze-{self.opt.unfreeze_epoch}" if self.opt.freezed else "_freezed-False"
+        folder_name = (
+            f"{self.opt.model}/"
+            f"seed-{self.opt.seed}_"
+            f"dataset-{self.opt.dataset}_"
+            f"size-{self.opt.input_size}_"
+            f"weights-{self.opt.weights_source}_"
+            f"{freeze_str.lstrip('_')}_"
+            f"criterion-{self.opt.criterion}_"
+            f"opt-{self.opt.optimizer}_"
+            f"headlr-{self.opt.head_lr:.5f}_"
+            f"backbonelr-{self.opt.backbone_lr:.5f}_"
+            f"decay-{self.opt.weight_decay:.1e}_"
+            f"bs-{self.opt.batch_size}_"
+            f"dropout-{self.opt.dropout_rate:.2f}_"
+            f"aug-{self.opt.data_augmentation}_"
+            f"scheduler-{''.join(self.opt.scheduler.split('_'))}"
+        )
+        return folder_name
 
-    for epoch in range(start_epoch, total_epoch):
-        train_loss = train(epoch, trainloader, model, optimizer, None, use_cuda, opt, trial)
-        val_loss = evaluate(valloader, model, None, use_cuda, opt, trial)
+    def _setup_logging(self) -> None:
+        """Initializes the CSV log file and creates required directories."""
+        folder_name = self._setup_folder_name()
+        self.log_path = Path(self.opt.output_dir) / folder_name
+        self.log_path.mkdir(parents=True, exist_ok=True)
+        print(f"\nLogs and checkpoints will be saved to: {self.log_path}")
 
-        print("Validation Loss: {:.4f}".format(val_loss))
+        log_file = self.log_path / "log.csv"
+        if log_file.exists() and self.opt.resume:
+            print(f"Resuming logging to existing file: {log_file}")
+            return
 
-        metric_for_scheduler = val_loss
-        scheduler.step(metric_for_scheduler)
-        current_lr = optimizer.param_groups[0]["lr"]
-        if current_lr != prev_lr:
-            print("Learning rate reduced from {:.6f} to {:.6f}".format(prev_lr, current_lr))
-            prev_lr = current_lr
+        header = ["epoch", "train_loss", "train_mae", "val_loss", "val_mae"]
+        with open(log_file, "w", newline="") as f:
+            csv.writer(f).writerow(header)
 
-        with open(log_file, "a") as f:
-            writer = csv.writer(f)
-            writer.writerow([epoch + 1, train_loss, val_loss])
 
-        is_best = val_loss < best_score
-        if is_best:
-            best_score = val_loss
-            early_stop_counter = 0
-            if not opt.no_model_save:
-                print("Saving best model...")
-                torch.save(model.state_dict(), os.path.join(path, "best_model_state.pth"))
-        else:
-            early_stop_counter += 1
+    def _log_metrics(
+        self,
+        epoch: int,
+        train_loss: float,
+        train_mae: float,
+        val_loss: float,
+        val_mae: float,
+    ) -> None:
+        """Appends metrics from the current epoch into the CSV log file."""
+        log_file = self.log_path / "log.csv"
+        row = [
+            epoch,
+            train_loss,
+            train_mae,
+            val_loss,
+            val_mae,
+        ]
+        with open(log_file, "a", newline="") as f:
+            csv.writer(f).writerow(row)
 
-        if not opt.no_checkpoint:
-            checkpoint = {
-                "epoch": epoch,
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "best_score": best_score,
-                "early_stop_counter": early_stop_counter,
-            }
-            save_checkpoint(checkpoint, os.path.join(path, "checkpoint.pth"))
 
-        if early_stop_counter >= early_stop_patience:
-            print("Early stopping triggered. No improvement in validation loss for {} epochs.".format(early_stop_patience))
-            break
+    def train_epoch(self, epoch: int) -> Tuple[float, float]:
+        """Runs a single training epoch and returns average loss alongside metrics."""
+        self.model.train()
+        total_loss = 0.0
+        all_preds, all_targets = [], []
+        num_batches = len(self.train_loader)
 
-        if trial is not None:
-            trial.report(val_loss, epoch)
-            if trial.should_prune():
-                raise optuna.exceptions.TrialPruned()
-            
-    return best_score
+        if self.display:
+            head_lr = self.optimizer.param_groups[0]["lr"]
+            backbone_lr = self.optimizer.param_groups[1]["lr"] if len(self.optimizer.param_groups) > 1 else head_lr
+            print(f"\nEpoch: {epoch} | Head LR: {head_lr:.6f} | Backbone LR: {backbone_lr:.6f}")
+
+        for batch_id, (inputs, targets) in enumerate(self.train_loader):
+            inputs, targets = inputs.to(self.device), targets.to(self.device)
+            if targets.dim() == 1:
+                targets = targets.unsqueeze(1)
+
+            self.optimizer.zero_grad()
+
+            with torch.amp.autocast("cuda", enabled=self.opt.use_amp and self.device.type == "cuda"):
+                outputs = self.model(inputs)
+                loss = self.criterion(outputs, targets)
+
+            self.scaler.scale(loss).backward()
+
+            if self.opt.max_grad_norm > 0:
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.opt.max_grad_norm)
+
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+
+            total_loss += loss.item()
+            all_preds.append(outputs.detach().cpu())
+            all_targets.append(targets.detach().cpu())
+
+            if self.display:
+                progress = (batch_id + 1) / num_batches
+                bar = "█" * int(progress * 20) + " " * int(20 - int(progress * 20))
+                print(f"Training: |{bar}| {progress * 100:.2f}% [{batch_id + 1}/{num_batches}]", end="\r")
+
+        if self.display:
+            print(" " * 80, end="\r")
+
+        avg_loss = total_loss / max(num_batches, 1)
+        mae = torch.mean(torch.abs(torch.cat(all_preds) - torch.cat(all_targets))).item()
+        return avg_loss, mae
+
+
+    def run(self) -> Tuple[float, float]:
+        """Runs the complete training loop, evaluation, early stopping, and Optuna pruning."""
+        if self.display:
+            print(f"\nStarting Age Model Training: {self.opt.model} on {self.opt.dataset}")
+            print(f"Device: {self.device} | Batch Size: {self.opt.batch_size} | Epochs: {self.opt.epochs}")
+
+        best_val_loss = float("inf")
+        best_mae = float("inf")
+        early_stop_counter = 0
+
+        for epoch in range(self.opt.epochs):
+            if self.opt.freezed and self.opt.unfreeze_epoch >= 0 and epoch == self.opt.unfreeze_epoch:
+                if self.display:
+                    print(f"\n>>> Epoch {epoch}: Unfreezing backbone layers for fine-tuning <<<")
+                set_backbone_trainable(self.model, trainable=True)
+
+
+            train_loss, train_mae = self.train_epoch(epoch)
+            val_loss, val_mae, _, _ = evaluate(self.val_loader, self.model, criterion=self.criterion, device=self.device, display=self.display)
+            val_loss = float(val_loss.item() if hasattr(val_loss, "item") else val_loss)
+
+            if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                self.scheduler.step(val_loss)
+            else:
+                self.scheduler.step()
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_mae = val_mae
+                early_stop_counter = 0
+                if not self.opt.no_model_save:
+                    torch.save(self.model.state_dict(), self.log_path / "best_model_state.pth")
+            else:
+                early_stop_counter += 1
+
+            if self.display:
+                print(f"Train Loss: {train_loss:.4f} | MAE: {train_mae:.2f}")
+                print(f"Val Loss:   {val_loss:.4f} | MAE: {val_mae:.2f}")
+                self._log_metrics(epoch, train_loss, train_mae, val_loss, val_mae)
+            else:
+                print(
+                    f"[Trial {self.trial.number} | Epoch {epoch}] Train Loss: {train_loss:6.4f} -> MAE: {train_mae:5.2f}"
+                    f" | Val Loss: {val_loss:6.4f} -> MAE: {val_mae:5.2f}",
+                    end="\r",
+                )
+
+            if early_stop_counter >= self.opt.early_stopping_patience:
+                if self.display:
+                    print(f"\n>>> Early stopping at epoch {epoch} <<<")
+                break
+
+            if self.is_optuna:
+                self.trial.report(val_loss, step=epoch)
+                self.trial.set_user_attr("best_mae", best_mae)
+                if self.trial.should_prune():
+                    print(" " * 150, end="\r")
+                    raise optuna.exceptions.TrialPruned()
+
+        return best_val_loss, best_mae
+
+
+def run_training(opt: argparse.Namespace, trial: Optional[optuna.trial.Trial] = None):
+    """Initializes and runs the Age Estimation Trainer."""
+    trainer = Trainer(opt, trial)
+    return trainer.run()
 
 
 def build_parser():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
-    parser.add_argument("--dataset", type=str, default="agedb224", choices=["agedb224", "agedb48", "utkface224", "utkface48", "imdb224", "imdb48", "wiki224", "wiki48"], help="Dataset name (default: agedb)")
-    parser.add_argument("--early_stopping_patience", type=int, default=20, help="Number of epochs to wait for improvement before early stopping")
+    # Execution parameters 
     parser.add_argument("--output_dir", type=str, default="./output", help="Directory to save checkpoints and logs")
-    parser.add_argument("--batch_size", type=int, default=32, help="Batch size for training (default: 32)")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", choices=["cuda", "cpu"])
+    parser.add_argument("--resume", action="store_true", help="Resume training from previous state")
+    parser.add_argument("--no_model_save", action="store_true", help="Disable model saving")
+    parser.add_argument("--num_workers", type=int, default=4, help="Number of workers for data loading (default: 4)")
+    parser.add_argument("--use_amp", action="store_true", default=True, help="Enable Automatic Mixed Precision (AMP)")
+    parser.add_argument("--early_stopping_patience", type=int, default=20, help="Number of epochs to wait for improvement before early stopping")
     parser.add_argument("--epochs", type=int, default=100, help="Number of epochs to train (default: 100)")
-    parser.add_argument("--learning_rate", type=float, default=0.001, help="Learning rate for the optimizer (default: 0.001)")
+
+    # Dataset parameters
+    parser.add_argument("--dataset", type=str, default="agedb", choices=["agedb", "utkface", "imdb", "wiki"], help="Dataset name (default: agedb)")
+    parser.add_argument("--input_size", type=int, default=224, help="Input size for the images (default: 224)")
+    parser.add_argument("--batch_size", type=int, default=32, help="Batch size for training (default: 32)")
+
+    # Model parameters
     parser.add_argument("--model", type=str, default="vgg16", choices=["vgg11", "vgg13", "vgg16", "vgg19", "resnet18", "resnet34", "resnet50", "efficientnet", "mobilenet", "mobilefacenet"], help="Model architecture to use (default: vgg16)")
     parser.add_argument("--pretrained", action="store_true", help="Use pretrained weights for the model")
+    parser.add_argument("--weights_source", type=str, default="imagenet", choices=["imagenet", "custom"], help="Source of pretrained weights (default: imagenet)")
     parser.add_argument("--freezed", action="store_true", help="Freeze the convolutional layers of the model")
-    parser.add_argument("--num_outputs", type=int, default=1, help="Number of outputs for the regression head (default: 1)")
-    parser.add_argument("--dropout_rate", type=float, default=0.5, help="Dropout rate for the regression head (default: 0.5)")
+    parser.add_argument("--unfreeze_epoch", type=int, default=0, help="Epoch to unfreeze backbone (-1 disables mid-training unfreeze)")
+    parser.add_argument("--head_lr", type=float, default=1e-3, help="Learning rate for model head")
+    parser.add_argument("--backbone_lr", type=float, default=1e-4, help="Learning rate for backbone parameters")
+    parser.add_argument("--dropout_rate", type=float, default=0.5, help="Dropout rate for the model head")
+
+    # Learning parameters
+    parser.add_argument("--criterion", type=str, default="l1", choices=["l1", "mse", "huber"], help="Loss criterion to use (default: l1)")
     parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "sgd", "adamw"], help="Optimizer to use (default: adam)")
-    parser.add_argument("--cuda", action="store_true", help="Use CUDA for training if available")
-    parser.add_argument("--grad_clip", type=float, default=0.0, help="Gradient clipping value (default: 0.0, no clipping)")
-    parser.add_argument("--data_augmentation_param", type=int, default=5, help="Data augmentation parameter for rotation (degrees), scaling (percent), and shifting (percent) (default: 5)")
-    parser.add_argument("--resume", action="store_true", help="Resume training from the last checkpoint if available")
-    parser.add_argument("--no_checkpoint", action="store_true", help="Disable checkpoint saving")
-    parser.add_argument("--no_model_save", action="store_true", help="Disable model saving")
+    parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm clipping (0 to disable)")    
+    
+    # Scheduler parameters
+    parser.add_argument("--scheduler", type=str, default="cosine_annealing", choices=["cosine_annealing", "reduce_on_plateau"], help="Learning rate scheduler to use (default: cosine)")
     parser.add_argument("--lr_factor", type=float, default=0.1, help="Factor by which to reduce learning rate (default: 0.1)")
     parser.add_argument("--lr_patience", type=int, default=10, help="Number of epochs to wait for improvement before reducing learning rate (default: 10)")
-    parser.add_argument("--lr_threshold", type=float, default=1e-4, help="Minimum change in loss to qualify as improvement (default: 1e-4)")
-    parser.add_argument("--lr_threshold_mode", type=str, default="rel", help="Mode to use for determining if loss has improved (default: rel)")
-    parser.add_argument("--lr_cooldown", type=int, default=0, help="Number of epochs to wait before resuming normal operation after reducing learning rate (default: 0)")
-    parser.add_argument("--lr_min", type=float, default=0.0, help="Minimum learning rate (default: 0.0)")
+    
+    # Regularization parameters
+    parser.add_argument("--weight_decay", type=float, default=5e-4, help="Weight decay regularization")
+    parser.add_argument("--data_augmentation", action="store_true", help="Apply data augmentation")
 
     return parser
 
 
 def main():
+    """CLI entry point for the age estimation training script."""
     parser = build_parser()
     opt = parser.parse_args()
     run_training(opt)
-
 
 if __name__ == "__main__":
     main()
