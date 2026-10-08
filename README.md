@@ -291,6 +291,30 @@ Options:
                         Directory where saved report files are stored
 ```
 
+## Implement and Evaluate cascaded pipeline
+
+Implement and evaluate a cascaded pipeline comprising a model trained on whole dataset and another trained on children-specific subset of dataset, based on Antipov, G., Baccouche, M., Berrani, S.-A., & Dugelay, J.-L. (2016). Apparent Age Estimation from Face Images Combining General and Chidlren-Specialized Deep Learning Models. In _IEEE Conference on Computer Vision and Pattern Recognition Workshops_ (pp. 801-809).
+
+```bash
+python -m test_cascaded.py
+```
+
+Options:
+
+```bash
+  -h, --help            show this help message and exit
+  --dataset DATASET     Name of the dataset.
+  --general_path GENERAL_PATH
+                        Path to state dict of general model.
+  --child_path CHILD_PATH
+                        Path to state dict of child model.
+  --split {Test,Val,Train}
+                        Dataset split.
+  --device {cuda,cpu}
+  --plot                Generate and save error profile plot.
+```
+
+
 ## Repository Layout
 
 - `data/`: untracked, store the dataset csvs generated with /src/data/prepare_datasets.py here

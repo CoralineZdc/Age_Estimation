@@ -213,8 +213,8 @@ def main() -> None:
     parser.add_argument("--n_trials", type=int, default=150, help="Number of Optuna trials")
     parser.add_argument("--optuna_seed", type=int, default=42, help="Random seed for reproducibility")
     parser.add_argument("--study_name", type=str, default="age_estimation_optimization")
-    parser.add_argument("--storage", type=str, default="sqlite:///optuna_age.db")
-    parser.add_argument("--log_dir", type=str, default="./output/optuna_logs")
+    parser.add_argument("--storage", type=str, default="sqlite:///hpo_age.db")
+    parser.add_argument("--log_dir", type=str, default="./output/hpo", help="Directory to save trial logs and summaries")
     parser.add_argument("--resume_study", action="store_true", help="Resume an existing Optuna study")
     parser.add_argument("--pruner", type=str, default="median", choices=["hyperband", "median", "none"], help="Pruner type for Optuna")
 

@@ -2,3 +2,4 @@
 /models/weights/
 /.venv/
 __pycache__/
+/output/
