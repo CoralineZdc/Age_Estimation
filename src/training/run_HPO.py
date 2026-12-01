@@ -17,7 +17,6 @@ from optuna.samplers import TPESampler
 
 from src.training.train import build_parser, run_training
 from src.utils import (
-    get_project_root,
     parse_csv_floats,
     parse_csv_ints,
     parse_csv_strings,
@@ -112,10 +111,10 @@ def setup_params(trial: optuna.trial.Trial, base_opt: argparse.Namespace, explic
     opt.no_checkpoint = True
 
     param_types = {
-        "categorical": ["model", "dataset", "weights_source", "optimizer", "input_size", "criterion", "scheduler"],
+        "categorical": ["model", "dataset", "weights_source", "optimizer", "input_size", "scheduler"],
         "log_float": ["head_lr", "backbone_lr", "weight_decay"],
         "linear_float": ["dropout_rate", "lr_factor"],
-        "int": ["batch_size", "unfreeze_epoch", "lr_patience"],
+        "int": ["unfreeze_epoch", "lr_patience"],
     }
 
     for ptype, params in param_types.items():
@@ -140,7 +139,9 @@ def setup_params(trial: optuna.trial.Trial, base_opt: argparse.Namespace, explic
         }
         max_bs = model_bs_max.get(opt.model.lower(), 32)
         valid_bs = [b for b in bs_bounds if b <= max_bs] or bs_bounds
-        opt.batch_size = suggest_param(trial, "batch_size", valid_bs, "categorical")
+        param_name = f"batch_size_{opt.model.lower()}"
+        opt.batch_size = suggest_param(trial, param_name, valid_bs, "categorical")
+        trial.set_user_attr("batch_size", opt.batch_size)
     else:
         trial.set_user_attr("batch_size", getattr(opt, "batch_size"))
 
@@ -161,14 +162,16 @@ def objective(
 
     start_time = time.time()
     status = "COMPLETE"
-    best_val_loss = float("inf")
+    mae_val = float("inf")
+
+    loss_val = float("inf")
 
     try:
-        result = run_training(opt, trial=trial)
-        if isinstance(result, tuple):
-            best_val_loss = float(result[0])
-        else:
-            best_val_loss = float(result)
+        loss_val = float(run_training(opt, trial=trial))
+
+    except optuna.exceptions.TrialPruned:
+        status = "PRUNED"
+        raise
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
         status = "PRUNED (OOM)"
@@ -182,28 +185,27 @@ def objective(
 
         file_exists = log_csv_path.exists()
         active_param_keys = [
-            "model", "dataset", "input_size", "batch_size", "criterion", "weights_source", 
+            "model", "dataset", "input_size", "batch_size", "weights_source", 
             "optimizer","dropout_rate", "weight_decay", "unfreeze_epoch", 
             "head_lr", "backbone_lr", "scheduler", "lr_factor", "lr_patience"]
-
-        metric_val = round(best_val_loss, 4) if best_val_loss != float("inf") else "N/A"
-        mae_val = trial.user_attrs.get("best_mae", "N/A")
+        
+        loss_val = round(loss_val, 4) if loss_val != float("inf") else "N/A"
 
         with open(log_csv_path, "a", newline="") as f:
             writer = csv.writer(f)
             if not file_exists:
-                header = ["trial_num", "status", "val_loss", "val_mae", "duration_sec"] + active_param_keys
+                header = ["trial_num", "status", "val_loss", "duration_sec"] + active_param_keys
                 writer.writerow(header)
 
             param_values = [trial.params.get(k, getattr(opt, k, "N/A")) for k in active_param_keys]
-            row = [trial.number, status, metric_val, mae_val, elapsed_time] + param_values
+            row = [trial.number, status, loss_val, elapsed_time] + param_values
             writer.writerow(row)
 
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    return best_val_loss
+    return loss_val if loss_val != "N/A" else float("inf")
     
 
 def main() -> None:
@@ -222,18 +224,17 @@ def main() -> None:
     parser.add_argument("--range_dataset", type=parse_csv_strings, default="agedb,utkface,wiki,imdb", help="Datasets to search over")
     parser.add_argument("--range_input_size", type=parse_csv_ints, default="48,112,224", help="Input image sizes to search over")
     parser.add_argument("--range_batch_size", type=parse_csv_ints, default="8,16,32,64", help="Discrete batch sizes")
-    parser.add_argument("--range_model", type=parse_csv_strings, default="vgg16,vgg19,resnet18,efficientnet,mobilenet", help="Backbone model options")
+    parser.add_argument("--range_model", type=parse_csv_strings, default="vgg16,vgg19,resnet18,resnet50,mobilefacenet,efficientnet,mobilenet", help="Backbone model options")
     parser.add_argument("--range_weights_source", type=parse_csv_strings, default="imagenet,custom", help="Weight source options")
-    parser.add_argument("--range_unfreeze_epoch", type=parse_csv_ints, default="0,5,10,15", help="Epochs to unfreeze backbone")
+    parser.add_argument("--range_unfreeze_epoch", type=parse_csv_ints, default="0,15", help="Epochs to unfreeze backbone")
     parser.add_argument("--range_head_lr", type=parse_csv_floats, default="1e-5,1e-1", help="'Min, Max' bounds for learning rate")
     parser.add_argument("--range_backbone_lr", type=parse_csv_floats, default="1e-5,1e-1", help="'Min, Max' bounds for backbone learning rate")
     parser.add_argument("--range_dropout_rate", type=parse_csv_floats, default="0.1,0.5,0.1", help="'Min, Max, Step' for dropout")
-    parser.add_argument("--range_criterion", type=parse_csv_strings, default="mse,l1,huber", help="Loss function options")
     parser.add_argument("--range_optimizer", type=parse_csv_strings, default="adam,sgd,adamw", help="Optimizers to search over")
     parser.add_argument("--range_scheduler", type=parse_csv_strings, default="cosine_annealing,reduce_on_plateau", help="Learning rate scheduler options")
     parser.add_argument("--range_lr_factor", type=parse_csv_floats, default="0.1,0.5", help="Learning rate factor range")
     parser.add_argument("--range_lr_patience", type=parse_csv_ints, default="5,20", help="Scheduler patience range")
-    parser.add_argument("--range_weight_decay", type=parse_csv_floats, default="0.0,0.01", help="Weight decay range")
+    parser.add_argument("--range_weight_decay", type=parse_csv_floats, default="1e-5, 0.1", help="Weight decay range")
   
     explicit_args = get_explicit_cli_args(parser)
     opt = parser.parse_args()

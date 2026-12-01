@@ -24,7 +24,7 @@ def evaluate(
         criterion: torch.nn.Module, 
         device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu"), 
         display: bool = True
-    ) -> Tuple[float, float, np.ndarray, np.ndarray]:
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
     """
     Evaluates an age estimation model on the provided dataloader.
 
@@ -36,12 +36,11 @@ def evaluate(
         display: Whether to print visual progress bar.
 
     Returns:
-        Tuple of (average_loss, MAE, targets_array, preds_array).
+        Tuple of (average_loss, targets_array, preds_array).
     """
     model.eval()
     total_loss = 0.0
     total_samples = 0
-    total_abs_error = 0.0
     total_batches = len(dataloader)
 
     all_targets, all_preds = [], []
@@ -63,7 +62,6 @@ def evaluate(
             batch_size = inputs.size(0)
             total_samples += batch_size
             total_loss += loss.item() * batch_size
-            total_abs_error += torch.abs(outputs - targets).sum().item()
             
             all_targets.append(targets.cpu().numpy().flatten())
             all_preds.append(outputs.cpu().numpy().flatten())
@@ -72,12 +70,37 @@ def evaluate(
         print(" " * 80, end="\r")  # Clear the line after evaluation
 
     avg_loss = total_loss / max(total_samples, 1)
-    mae = total_abs_error / max(total_samples, 1)
 
     targets_array = np.concatenate(all_targets)
     preds_array = np.concatenate(all_preds)
 
-    return avg_loss, mae, targets_array, preds_array
+    return avg_loss, targets_array, preds_array
+
+def compute_child_mae(targets: np.ndarray, predictions: np.ndarray, child_threshold: float = 16.0) -> Tuple[float, float, float]:
+    """
+    Computes the Mean Absolute Error (MAE) for child samples based on a specified age threshold.
+
+    Args:
+        targets: Array of true age values.
+        predictions: Array of predicted age values.
+        child_threshold: Age threshold to define child samples.
+
+    Returns:
+        Tuple of (MAE, Max error, Min error) for child samples.
+    """
+    child_mask = targets < child_threshold
+    if not np.any(child_mask):
+        print("No child samples found.")
+        return 0.0, 0.0, 0.0
+
+    child_targets = targets[child_mask]
+    child_predictions = predictions[child_mask]
+
+    mae = np.mean(np.abs(child_predictions - child_targets))
+    max_error = np.max(np.abs(child_predictions - child_targets))
+    min_error = np.min(np.abs(child_predictions - child_targets))
+
+    return float(mae), float(max_error), float(min_error)
 
 
 def plot_error_per_age(
@@ -167,19 +190,23 @@ def main()-> None:
     args = parser.parse_args()
     device = torch.device(args.device)
 
-    state_dict_path = Path(args.state_dict_path)
-    if not state_dict_path.is_absolute():
-        state_dict_path = get_project_root() / "output" / state_dict_path
+    state_dict_dir = Path(args.state_dict_dir)
+    if not state_dict_dir.is_absolute():
+        state_dict_dir = get_project_root() / "output" / state_dict_dir
 
-    if state_dict_path.is_dir():
-        state_dict_path = next(state_dict_path.glob("*.pth"), None)
+    if state_dict_dir.is_dir():
+        state_dict_path = next(state_dict_dir.glob("*.pth"), None)
+    else:
+        state_dict_path = state_dict_dir if state_dict_dir.suffix == ".pth" else None
 
     if state_dict_path is None or not state_dict_path.exists():
-        raise FileNotFoundError(f"State dict file not found in {args.state_dict_path}")
+        raise FileNotFoundError(f"State dict file not found in {args.state_dict_dir}")
 
     # Extract simulation parameters from the state dict path
     simu_params = get_simu_params(state_dict_path)
+    age = simu_params.get("age", "all").lower()
     dataset_name = simu_params.get("dataset", "agedb")
+    dataset_name = f"children-{dataset_name}" if age == "children" else dataset_name
     dropout_rate = float(simu_params.get("dropout", 0.0))
     batch_size = int(simu_params.get("bs", 32))
     modelweights = simu_params.get("weights", "imagenet")
@@ -227,7 +254,9 @@ def main()-> None:
     # Run evaluation
     print(f"Evaluating model on dataset {dataset_name} (split: {args.split}) with batch size {batch_size}...")
     criterion = torch.nn.L1Loss()
-    avg_loss, mae, targets_array, preds_array = evaluate(test_loader, model, criterion=criterion, device=device)
+    avg_loss, targets_array, preds_array = evaluate(test_loader, model, criterion=criterion, device=device)
+    child_mae, child_max_error, child_min_error = compute_child_mae(targets_array, preds_array)
+
     
     # Display results
     print("\n" + "=" * 50)
@@ -235,8 +264,10 @@ def main()-> None:
     print("=" * 50)
     print(f"Dataset             : {dataset_name}")
     print(f"Model Architecture  : {model_name.upper()}")
-    print(f"Average Loss        : {avg_loss:.4f}")
-    print(f"Mean Absolute Error : {mae:.4f}")
+    print(f"Average MAE         : {avg_loss:.4f}")
+    print(f"Child MAE           : {child_mae:.4f}")
+    print(f"Child Max Error     : {child_max_error:.4f}")
+    print(f"Child Min Error     : {child_min_error:.4f}")
     print("=" * 50)                                 
 
     # Generate error profile plot if requested

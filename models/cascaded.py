@@ -104,7 +104,7 @@ def load_single_model(state_dict_path: Path, device: torch.device) -> Tuple[torc
 
 
 def load_cascaded_pipeline(
-    dataset_name: str,
+    dataset_name: str = "agedb",
     general_path: Optional[Path] = None,
     child_path: Optional[Path] = None,
     device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu"),
@@ -117,6 +117,7 @@ def load_cascaded_pipeline(
     if general_path is None or not general_path.exists():
         general_path = auto_find_state_dict(dataset_name, target_type="general", output_dir=output_dir)
     if child_path is None or not child_path.exists():
+        print(f"Child model path not provided or does not exist : {child_path}. Attempting to auto-find child model for dataset '{dataset_name}' in {output_dir.resolve()}.")
         child_path = auto_find_state_dict(dataset_name, target_type="child", output_dir=output_dir)
 
     print(f"Loading General Model from: {general_path.resolve()}")
@@ -128,7 +129,7 @@ def load_cascaded_pipeline(
     pipeline = CascadedAgeEstimator(
         general_model=general_model,
         child_model=child_model,
-        child_threshold=18.0,
+        child_threshold=16.0,
     )
     pipeline.to(device)
     return pipeline, simu_params

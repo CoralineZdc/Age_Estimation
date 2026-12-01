@@ -71,10 +71,6 @@ def load_and_clean_data(csv_path: Path) -> pd.DataFrame:
             lines = [re.sub(r'(?<!")(\[[^\]]+\])(?!")', r'"\1"', line) for line in f]
         df = pd.read_csv(StringIO("".join(lines)), engine="python", on_bad_lines="skip")
 
-    # Normalize state/status
-    if "state" in df.columns and "status" not in df.columns:
-        df["status"] = df["state"]
-
     if "trial_id" in df.columns and "trial_num" not in df.columns:
         df["trial_num"] = df["trial_id"]
     elif "number" in df.columns and "trial_num" not in df.columns:
@@ -85,7 +81,7 @@ def load_and_clean_data(csv_path: Path) -> pd.DataFrame:
     df = df.rename(columns=rename_dict)
 
     # Normalize numeric types
-    non_numeric = {"status", "model", "dataset", "optimizer", "scheduler"}
+    non_numeric = {"status", "model", "dataset", "optimizer", "optimizer", "scheduler", "weights_source", "criterion"}
     for col in df.columns:
         if col not in non_numeric and not col.startswith("_"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -159,20 +155,43 @@ def format_time(seconds: float) -> str:
 
 def generate_best_run_command(csv_path: Path, best_row: pd.Series) -> str:
     """Constructs the exact executable CLI command for the best trial."""
-    cmd_args = ["python", "-m", "src.training.train"]
+    cmd_args = ["python", "-m", "train"]
     
     known_args = [
-        "dataset", "model", "input_size", "batch_size", "learning_rate",
-        "dropout_rate", "optimizer", "data_augmentation_param", "lr_factor",
-        "lr_patience", "lr_threshold", "epochs"
+        "epochs", "dataset", "input_size", "batch_size", 
+        "model", "pretrained", "weights_source", "freezed", "unfreeze_epoch",
+        "head_lr", "backbone_lr", "dropout_rate", 
+        "optimizer", "scheduler", "lr_factor", "lr_patience", "weight_decay"   
     ]
+
+    csv_path_args = csv_path.stem.split("_")
+    for arg in known_args:
+        split_arg = arg.split("_")
+        if len(split_arg) > 1:
+            if split_arg[0] in csv_path_args:
+                id_arg = csv_path_args.index(split_arg[0])
+                if id_arg + 1 < len(csv_path_args) and split_arg[1] in csv_path_args[id_arg + 1]:
+                    new_arg = "_".join(csv_path_args[id_arg:id_arg + 1])
+                    print(split_arg, new_arg)
+                    csv_path_args.pop(id_arg)
+                    csv_path_args.pop(id_arg)
+                    csv_path_args.insert(id_arg, new_arg)
+    for arg in csv_path_args:
+        key, value = arg.split("-", 1) if "-" in arg else (arg, None)
+        if key in known_args:
+            cmd_args.append(f"--{key} {value}" if value else f"--{key}")
     
     for arg in known_args:
         if arg in best_row and pd.notna(best_row[arg]) and str(best_row[arg]) != "N/A":
             arg_value = best_row[arg]
             if isinstance(arg_value, float) and arg_value.is_integer():
                 arg_value = int(arg_value)
-            cmd_args.append(f"--{arg} {arg_value}")
+            cmd_args.append(f"--{arg} {arg_value}") if f"--{arg} {arg_value}" not in cmd_args else None
+
+    if "children_only" in csv_path.stem:
+        cmd_args.append("--children_only")
+    if "data_augmentation" in csv_path.stem:
+        cmd_args.append("--data_augmentation")
 
     return " ".join(cmd_args)
 
@@ -182,10 +201,10 @@ def print_categorical_table(df: pd.DataFrame, cat_cols: List[str]) -> None:
     if not cat_cols:
         return
 
-    header = "+-------------------+----------------+-------+-----------+-----------+-----------+------------+"
+    header = "+-------------------+---------------------+-------+-----------+-----------+-----------+------------+"
     print("\n[ CATEGORICAL PARAMETER SUMMARY ]")
     print(header)
-    print(f"| {'Parameter':<17} | {'Category Value':<14} | {'Total':<5} | {'Mean Loss':<9} | {'Min Loss':<9} | {'Max Loss':<9} | {'Prune %':<10} |")
+    print(f"| {'Parameter':<17} | {'Category Value':<19} | {'Total':<5} | {'Mean Loss':<9} | {'Min Loss':<9} | {'Max Loss':<9} | {'Prune %':<10} |")
     print(header)
 
     for col in cat_cols:
@@ -207,7 +226,7 @@ def print_categorical_table(df: pd.DataFrame, cat_cols: List[str]) -> None:
             prune_rate = (row["pruned"] / row["total"]) * 100 if row["total"] > 0 else 0.0
             prune_str = f"{prune_rate:.1f}% ({int(row['pruned'])})"
             
-            print(f"| {param_name:<17} | {str(row[col]):<14} | {int(row['total']):<5} | {mean_str:<9} | {min_str:<9} | {max_str:<9} | {prune_str:<10} |")
+            print(f"| {param_name:<17} | {str(row[col]):<19} | {int(row['total']):<5} | {mean_str:<9} | {min_str:<9} | {max_str:<9} | {prune_str:<10} |")
         
         print(header)
 
@@ -367,10 +386,24 @@ def analyze_trials(csv_path: Path, top_k: int = 5, save: bool = False, output_di
         print(f"\n[ TOP {top_k} BEST CONFIGURATIONS ]")
         top_trials = completed_df.sort_values(by="val_loss", ascending=True).head(top_k)
         
-        meta_cols = ["trial_num", "val_mae", "val_loss", "duration_sec"]
+        meta_cols = ["trial_num", "val_loss", "duration_sec"]
         meta_present = [c for c in meta_cols if c in top_trials.columns]
         hp_present = [c for c in top_trials.columns if c not in meta_cols and not c.startswith("_")]
         display_cols = meta_present + hp_present
+
+        fixed_cols = csv_path.stem.split("_")
+        for col in display_cols:
+            col_split = col.split("_")
+            if len(col_split) > 1 and col_split[0] in fixed_cols:
+                if col_split[1] in fixed_cols[fixed_cols.index(col_split[0]) + 1:]:
+                    display_cols.remove(col)
+            else:
+                if col in fixed_cols:
+                    display_cols.remove(col)
+        if "status" in display_cols:
+            display_cols.remove("status")
+        if "val_mae" in display_cols and "val_loss" in display_cols:
+            display_cols.remove("val_mae")
         
         pd.set_option("display.max_columns", None)
         pd.set_option("display.width", 1000)
@@ -390,7 +423,7 @@ def main() -> None:
     parser.add_argument("--search_dir", type=str, default="./output", help="Directory to search if csv_path is not specified")
     parser.add_argument("--top_k", type=int, default=5, help="Number of top trials to display")
     parser.add_argument("--save", action="store_true", help="Save text report of the analysis output")
-    parser.add_argument("--output_dir", type=str, default="./output/optuna_logs", help="Directory where saved report files are stored")
+    parser.add_argument("--output_dir", type=str, default="./output/hpo", help="Directory where saved report files are stored")
 
     args = parser.parse_args()
     save_dir = Path(args.output_dir)

@@ -105,7 +105,7 @@ python -m train
 
 ```bash
   --scheduler {cosine_annealing,reduce_on_plateau}
-                        Learning rate scheduler to use (default: cosine)
+                        Learning rate scheduler to use (default: cosine_annealing)
   --lr_factor LR_FACTOR
                         Factor by which to reduce learning rate (default: 0.1)
   --lr_patience LR_PATIENCE
@@ -336,7 +336,7 @@ Options:
 
 ### UTKFace
 
-- Source: Zhifei, Z., Yang, S., & Qi, H. (2017). Age Progression/Regression by Conditional Adversarial Autoencoder. In _IEEE Conference on Computer Vision and Pattern Recognition_ (pp.5810-5818)
+- Source: Zhang, Z., Song, Y., & Qi, H. (2017). UTKFace Large Scale Face Dataset
 - Available at: [https://susanqq.github.io/UTKFace/](https://susanqq.github.io/UTKFace/)
 - Licence: Available for non-commercial research purposes only
 

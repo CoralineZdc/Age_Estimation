@@ -55,8 +55,10 @@ class Trainer:
             num_channels=self.num_channels,
         )
 
-        train_ds = AgeDataset(dataset=self.opt.dataset, split="Train", transform=train_tf, display=self.display)
-        val_ds = AgeDataset(dataset=self.opt.dataset, split="Val", transform=val_tf, display=self.display)
+        dataset = f"{'children-' if self.opt.children_only else ''}{self.opt.dataset.lower()}"
+
+        train_ds = AgeDataset(dataset=dataset, split="Train", transform=train_tf, display=self.display)
+        val_ds = AgeDataset(dataset=dataset, split="Val", transform=val_tf, display=self.display)
 
         self.train_loader = torch.utils.data.DataLoader(
             train_ds, batch_size=self.opt.batch_size, shuffle=True, num_workers=self.opt.num_workers
@@ -99,12 +101,8 @@ class Trainer:
         """Configures optimizer, loss criterion, AMP scaler, and LR scheduler."""
         groups = get_parameter_groups(self.model, self.opt.head_lr, self.opt.backbone_lr, self.opt.weight_decay)
         opts = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "sgd": torch.optim.SGD}
-        criterions = {"l1": nn.L1Loss, "mse": nn.MSELoss, "huber": nn.HuberLoss}
         self.optimizer = opts[self.opt.optimizer.lower()](groups)
-
-        if self.opt.criterion not in criterions:
-            raise ValueError(f"Unsupported criterion: {self.opt.criterion}. Supported: {list(criterions.keys())}")
-        self.criterion = criterions[self.opt.criterion]()
+        self.criterion = nn.L1Loss()
 
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.opt.use_amp and self.device.type == "cuda")
 
@@ -119,14 +117,15 @@ class Trainer:
     def _setup_folder_name(self) -> str:
         """Constructs a descriptive output folder path based on experiment options."""
         freeze_str = f"_unfreeze-{self.opt.unfreeze_epoch}" if self.opt.freezed else "_freezed-False"
+        age_str = "children" if self.opt.children_only else "all"
         folder_name = (
             f"{self.opt.model}/"
             f"seed-{self.opt.seed}_"
             f"dataset-{self.opt.dataset}_"
+            f"age-{age_str}_"
             f"size-{self.opt.input_size}_"
             f"weights-{self.opt.weights_source}_"
             f"{freeze_str.lstrip('_')}_"
-            f"criterion-{self.opt.criterion}_"
             f"opt-{self.opt.optimizer}_"
             f"headlr-{self.opt.head_lr:.5f}_"
             f"backbonelr-{self.opt.backbone_lr:.5f}_"
@@ -159,30 +158,26 @@ class Trainer:
         self,
         epoch: int,
         train_loss: float,
-        train_mae: float,
         val_loss: float,
-        val_mae: float,
     ) -> None:
         """Appends metrics from the current epoch into the CSV log file."""
         log_file = self.log_path / "log.csv"
         row = [
             epoch,
             train_loss,
-            train_mae,
             val_loss,
-            val_mae,
         ]
         with open(log_file, "a", newline="") as f:
             csv.writer(f).writerow(row)
 
 
-    def train_epoch(self, epoch: int) -> Tuple[float, float]:
+
+    def train_epoch(self, epoch: int) -> float:
         """Runs a single training epoch and returns average loss alongside metrics."""
         self.model.train()
         total_loss = 0.0
         all_preds, all_targets = [], []
         num_batches = len(self.train_loader)
-
         if self.display:
             head_lr = self.optimizer.param_groups[0]["lr"]
             backbone_lr = self.optimizer.param_groups[1]["lr"] if len(self.optimizer.param_groups) > 1 else head_lr
@@ -221,18 +216,16 @@ class Trainer:
             print(" " * 80, end="\r")
 
         avg_loss = total_loss / max(num_batches, 1)
-        mae = torch.mean(torch.abs(torch.cat(all_preds) - torch.cat(all_targets))).item()
-        return avg_loss, mae
+        return avg_loss
 
 
-    def run(self) -> Tuple[float, float]:
+    def run(self) -> float:
         """Runs the complete training loop, evaluation, early stopping, and Optuna pruning."""
         if self.display:
             print(f"\nStarting Age Model Training: {self.opt.model} on {self.opt.dataset}")
             print(f"Device: {self.device} | Batch Size: {self.opt.batch_size} | Epochs: {self.opt.epochs}")
 
         best_val_loss = float("inf")
-        best_mae = float("inf")
         early_stop_counter = 0
 
         for epoch in range(self.opt.epochs):
@@ -242,8 +235,8 @@ class Trainer:
                 set_backbone_trainable(self.model, trainable=True)
 
 
-            train_loss, train_mae = self.train_epoch(epoch)
-            val_loss, val_mae, _, _ = evaluate(self.val_loader, self.model, criterion=self.criterion, device=self.device, display=self.display)
+            train_loss = self.train_epoch(epoch)
+            val_loss, _, _ = evaluate(self.val_loader, self.model, criterion=self.criterion, device=self.device, display=self.display)
             val_loss = float(val_loss.item() if hasattr(val_loss, "item") else val_loss)
 
             if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
@@ -253,7 +246,6 @@ class Trainer:
 
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
-                best_mae = val_mae
                 early_stop_counter = 0
                 if not self.opt.no_model_save:
                     torch.save(self.model.state_dict(), self.log_path / "best_model_state.pth")
@@ -261,15 +253,11 @@ class Trainer:
                 early_stop_counter += 1
 
             if self.display:
-                print(f"Train Loss: {train_loss:.4f} | MAE: {train_mae:.2f}")
-                print(f"Val Loss:   {val_loss:.4f} | MAE: {val_mae:.2f}")
-                self._log_metrics(epoch, train_loss, train_mae, val_loss, val_mae)
+                print(f"Train Loss: {train_loss:.4f} | Val Loss:   {val_loss:.4f}")
+                self._log_metrics(epoch, train_loss, val_loss)
             else:
                 print(
-                    f"[Trial {self.trial.number} | Epoch {epoch}] Train Loss: {train_loss:6.4f} -> MAE: {train_mae:5.2f}"
-                    f" | Val Loss: {val_loss:6.4f} -> MAE: {val_mae:5.2f}",
-                    end="\r",
-                )
+                    f"[Trial {self.trial.number:<3d} | Epoch {epoch:<3d}] Train Loss: {train_loss:<7.4f} | Val Loss: {val_loss:<7.4f}",end="\r",)
 
             if early_stop_counter >= self.opt.early_stopping_patience:
                 if self.display:
@@ -278,12 +266,11 @@ class Trainer:
 
             if self.is_optuna:
                 self.trial.report(val_loss, step=epoch)
-                self.trial.set_user_attr("best_mae", best_mae)
                 if self.trial.should_prune():
                     print(" " * 150, end="\r")
                     raise optuna.exceptions.TrialPruned()
 
-        return best_val_loss, best_mae
+        return best_val_loss
 
 
 def run_training(opt: argparse.Namespace, trial: Optional[optuna.trial.Trial] = None):
@@ -307,6 +294,7 @@ def build_parser():
 
     # Dataset parameters
     parser.add_argument("--dataset", type=str, default="agedb", choices=["agedb", "utkface", "imdb", "wiki"], help="Dataset name (default: agedb)")
+    parser.add_argument("--children_only", action="store_true", help="Train only on child images if the dataset contains them")
     parser.add_argument("--input_size", type=int, default=224, help="Input size for the images (default: 224)")
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for training (default: 32)")
 
@@ -321,7 +309,6 @@ def build_parser():
     parser.add_argument("--dropout_rate", type=float, default=0.5, help="Dropout rate for the model head")
 
     # Learning parameters
-    parser.add_argument("--criterion", type=str, default="l1", choices=["l1", "mse", "huber"], help="Loss criterion to use (default: l1)")
     parser.add_argument("--optimizer", type=str, default="adam", choices=["adam", "sgd", "adamw"], help="Optimizer to use (default: adam)")
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm clipping (0 to disable)")    
     

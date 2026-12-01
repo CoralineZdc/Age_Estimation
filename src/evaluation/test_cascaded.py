@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from src.utils import AgeDataset, get_project_root, get_transforms
-from src.evaluation.test import evaluate, plot_error_per_age
+from src.evaluation.test import compute_child_mae, evaluate, plot_error_per_age
 from models.cascaded import load_cascaded_pipeline
 
 
@@ -29,6 +29,10 @@ def main() -> None:
 
     general_path = Path(args.general_path) if args.general_path else None
     child_path = Path(args.child_path) if args.child_path else None
+    if general_path and not general_path.is_absolute():
+        general_path = get_project_root() / "output" / general_path
+    if child_path and not child_path.is_absolute():
+        child_path = get_project_root() / "output" / child_path
 
     # Instantiate cascaded torch.nn.Module pipeline
     pipeline, simu_params = load_cascaded_pipeline(
@@ -66,14 +70,17 @@ def main() -> None:
     print(f"\nEvaluating Cascaded Pipeline on dataset {args.dataset} (split: {args.split})...")
 
     criterion = criterions.get(criterion_type, torch.nn.L1Loss())
-    avg_loss, mae, targets_array, preds_array = evaluate(test_loader, pipeline, criterion=criterion, device=device)
+    avg_mae, targets_array, preds_array = evaluate(test_loader, pipeline, criterion=criterion, device=device)
+    child_mae, child_max_error, child_min_error = compute_child_mae(targets_array, preds_array)
 
     print("\n" + "=" * 50)
     print(f"CASCADED EVALUATION RESULTS ({args.split.upper()} SPLIT)")
     print("=" * 50)
     print(f"Dataset             : {args.dataset}")
-    print(f"Average Loss        : {avg_loss:.4f}")
-    print(f"Mean Absolute Error : {mae:.4f}")
+    print(f"Average MAE        : {avg_mae:.4f}")
+    print(f"Child MAE           : {child_mae:.4f}")
+    print(f"Child Max Error     : {child_max_error:.4f}")
+    print(f"Child Min Error     : {child_min_error:.4f}")
     print("=" * 50)
 
     # Generate error profile plot using plot

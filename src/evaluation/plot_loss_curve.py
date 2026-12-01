@@ -54,7 +54,7 @@ def plot_loss_curve(csv_path: Path) -> Path:
     plt.figure(figsize=(10, 5))
     plt.plot(df["epoch"], df["train_loss"], label="Train Loss", color="tab:blue", linestyle="--", marker="o", markersize=3)
     plt.plot(df["epoch"], df["val_loss"], label="Validation Loss", color="tab:orange", linestyle="-", marker="s", markersize=3)
-    plt.title(f"{format_title_from_folder(csv_path.parent)}\nLoss Curve")
+    plt.title(f"{format_title_from_folder(csv_path)}\nLoss Curve")
     plt.grid(True, linestyle="--", alpha=0.5)
     plt.xlabel("Epoch")
     plt.ylabel("Loss")
@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dir",
         type=str,
-        required=True,
+        default="",
         help="Directory containing log csv files and where the loss curve images will be saved.",
     )
     return parser
